@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Raft 共識模擬器 — 領導者選舉與日誌複寫</title>
+<style>
+:root{--bg:#0b1020;--panel:#141b33;--panel2:#1a2342;--ink:#e8ecff;--mut:#9aa7d0;--acc:#5eead4;--lead:#fbbf24;--cand:#c084fc;--foll:#60a5fa;--bad:#f87171;--ok:#34d399;--line:#2a3560}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Segoe UI","Noto Sans TC",sans-serif;background:radial-gradient(1000px 500px at 80% -10%,#1e2a5a,transparent),var(--bg);color:var(--ink);line-height:1.55}
+header{padding:22px 16px 6px;max-width:1180px;margin:auto}h1{margin:0;font-size:clamp(24px,4.5vw,38px);letter-spacing:.02em}
+.sub{color:var(--mut);max-width:820px;margin:6px 0 0}
+main{max-width:1180px;margin:auto;padding:14px 16px 30px;display:grid;gap:14px}
+.card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:16px;padding:16px;box-shadow:0 10px 30px rgba(0,0,0,.35)}
+h2{margin:0 0 10px;font-size:18px}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+button,select,input[type=text]{background:#0e1530;color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:9px 13px;font-size:15px}
+button{cursor:pointer}button:hover{border-color:var(--acc)}button:disabled{opacity:.45;cursor:not-allowed}
+button.primary{background:linear-gradient(90deg,#0d9488,#2563eb);border:none;font-weight:700}
+button.danger{border-color:#7f1d1d}button.warn{border-color:#92400e}
+label{color:var(--mut);font-size:14px;display:flex;gap:6px;align-items:center}
+input[type=range]{accent-color:var(--acc)}
+.stat{font-variant-numeric:tabular-nums;background:#0e1530;border:1px solid var(--line);border-radius:999px;padding:4px 12px;font-size:14px}
+.stat b{color:var(--acc)}
+#nodes{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
+.node{border:2px solid var(--line);border-radius:14px;padding:12px;background:#101736;transition:border-color .25s,opacity .25s;position:relative}
+.node.leader{border-color:var(--lead);box-shadow:0 0 18px rgba(251,191,36,.25)}
+.node.candidate{border-color:var(--cand)}
+.node.follower{border-color:#2c4a7c}
+.node.dead{opacity:.42;filter:grayscale(.8)}
+.node h3{margin:0;font-size:17px;display:flex;justify-content:space-between;align-items:center}
+.badge{font-size:12px;padding:2px 9px;border-radius:999px;font-weight:700;color:#0b1020}
+.badge.leader{background:var(--lead)}.badge.candidate{background:var(--cand)}.badge.follower{background:var(--foll)}.badge.dead{background:var(--bad);color:#fff}
+.meta{color:var(--mut);font-size:13px;margin:6px 0;font-variant-numeric:tabular-nums}
+.bar{height:6px;background:#0a0f26;border-radius:99px;overflow:hidden;margin:4px 0 8px}
+.bar i{display:block;height:100%;background:var(--acc);transition:width .12s linear}
+.log{display:flex;flex-wrap:wrap;gap:5px;min-height:30px}
+.entry{font-size:12px;padding:3px 8px;border-radius:8px;border:1px dashed var(--mut);color:var(--mut);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.entry.committed{border:1px solid var(--ok);color:#052e22;background:var(--ok);font-weight:700}
+.entry small{opacity:.75}
+.empty{color:var(--mut);font-size:13px}
+.node .row{margin-top:10px}.node button{padding:5px 10px;font-size:13px}
+#events{max-height:300px;overflow:auto;display:grid;gap:4px;font-size:14px}
+.ev{padding:6px 10px;border-radius:8px;background:#0e1530;border-left:4px solid var(--line)}
+.ev.elect{border-left-color:var(--lead)}.ev.commit{border-left-color:var(--ok)}.ev.fault{border-left-color:var(--bad)}.ev.vote{border-left-color:var(--cand)}
+.ev time{color:var(--mut);font-variant-numeric:tabular-nums;margin-right:8px;font-size:12px}
+.legend{display:flex;flex-wrap:wrap;gap:14px;color:var(--mut);font-size:13px}
+.dot{display:inline-block;width:11px;height:11px;border-radius:50%;margin-right:5px;vertical-align:-1px}
+details{color:var(--mut)}summary{cursor:pointer;color:var(--ink);font-weight:600}
+footer{max-width:1180px;margin:auto;padding:0 16px 34px;color:var(--mut);font-size:13px}
+code{background:#0e1530;padding:1px 6px;border-radius:6px}
+@media(max-width:560px){.card{padding:13px}button,select,input[type=text]{font-size:14px}}
+</style>
+</head>
+<body>
+<header>
+<h1>🗳️ Raft 共識模擬器</h1>
+<p class="sub">真實實作 Raft 協定的狀態機：隨機選舉逾時、RequestVote、AppendEntries 心跳與日誌複寫、過半數提交。殺掉領導者、切斷網路、延遲或遺失訊息，觀察叢集如何維持一致性。</p>
+</header>
+<main>
+<section class="card" aria-label="叢集控制">
+<h2>叢集控制</h2>
+<div class="row">
+<label>節點數
+<select id="sizeSel"><option value="3">3</option><option value="5" selected>5</option><option value="7">7</option></select>
+</label>
+<button id="resetBtn">↺ 重置叢集</button>
+<button id="pauseBtn">⏸ 暫停</button>
+<button id="stepBtn">⏭ 單步 (1 tick)</button>
+<label>速度 <input type="range" id="speed" min="1" max="20" value="6"></label>
+<span class="stat">tick <b id="tickOut">0</b></span>
+<span class="stat">領導者 <b id="leaderOut">—</b></span>
+<span class="stat">任期 <b id="termOut">0</b></span>
+<span class="stat">已提交 <b id="commitOut">0</b></span>
+</div>
+<div class="row" style="margin-top:12px">
+<input type="text" id="cmdInput" placeholder="輸入客戶端指令，例如 set x=42" size="26" maxlength="60">
+<button id="submitBtn" class="primary">送出指令給領導者</button>
+<span id="submitMsg" class="empty" role="status"></span>
+</div>
+</section>
+
+<section class="card" aria-label="故障注入">
+<h2>故障注入</h2>
+<div class="row">
+<button id="partitionBtn" class="warn">✂️ 網路分割（少數派 vs 多數派）</button>
+<button id="healBtn">🩹 修復網路</button>
+<span class="stat" id="partitionOut">網路正常</span>
+</div>
+<div class="row" style="margin-top:10px">
+<label>訊息延遲 <input type="range" id="delay" min="1" max="12" value="1"> <b id="delayOut">1 tick</b></label>
+<label>訊息遺失率 <input type="range" id="drop" min="0" max="60" value="0"> <b id="dropOut">0%</b></label>
+</div>
+<p class="empty">提示：先分割網路再送指令——少數派的舊領導者能寫入自己的日誌，但永遠無法過半提交；多數派會選出新領導者並正常提交。修復後舊日誌的未提交項目會被覆寫（Log Matching）。</p>
+</section>
+
+<section class="card" aria-label="節點狀態">
+<h2>節點</h2>
+<div class="legend" style="margin-bottom:12px">
+<span><span class="dot" style="background:var(--lead)"></span>Leader 領導者</span>
+<span><span class="dot" style="background:var(--cand)"></span>Candidate 候選人</span>
+<span><span class="dot" style="background:var(--foll)"></span>Follower 跟隨者</span>
+<span>綠色實心＝已提交 (committed)，虛線＝未提交；進度條＝選舉逾時倒數</span>
+</div>
+<div id="nodes"></div>
+</section>
+
+<section class="card" aria-label="事件日誌">
+<h2>事件日誌（選舉與提交的來龍去脈）</h2>
+<div id="events"></div>
+</section>
+
+<section class="card">
+<details>
+<summary>Raft 規則速覽（本模擬器實際實作的邏輯）</summary>
+<ul>
+<li><b>選舉限制 (Election Restriction)</b>：投票者只投給日誌至少和自己一樣新的候選人（先比最後一筆的任期，再比長度），保證已提交的項目不會遺失。</li>
+<li><b>一任期一領導者</b>：每個節點每任期最多投一票，候選人需過半數票才能當選，因此同一任期不可能有兩個領導者。</li>
+<li><b>日誌匹配 (Log Matching)</b>：AppendEntries 帶 <code>prevLogIndex/prevLogTerm</code> 一致性檢查；衝突的未提交項目會被截斷覆寫。</li>
+<li><b>過半提交</b>：領導者只在過半節點複寫後才推進 commitIndex，且只直接提交自己任期的項目（Raft 論文 §5.4.2），舊任期項目隨新項目一併提交。</li>
+<li><b>隨機逾時</b>：每個節點的選舉逾時隨機化，避免同時參選造成票數分裂 (split vote) 無限重演。</li>
+</ul>
+</details>
+</section>
+</main>
+<footer>
+<p><b>免責聲明：</b>本頁面為教育用途的 Raft 共識演算法模擬，訊息傳遞、時鐘與故障皆為簡化模型，不代表任何生產系統的效能、安全性或正確性保證。演算法出自 Ongaro &amp; Ousterhout 的 Raft 論文（<i>In Search of an Understandable Consensus Algorithm</i>, 2014）。所有運算皆在本機瀏覽器進行，不收集任何資料。</p>
+</footer>
+<script>
+"use strict";
+/* ============ Raft core (deterministic, tick-based, seedable) ============ */
+function mulberry32(seed){return function(){seed|=0;seed=seed+0x6D2B79F5|0;var t=Math.imul(seed^seed>>>15,1|seed);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+function createCluster(opts){
+  opts=opts||{};
+  var size=opts.size||5;
+  var rng=mulberry32(opts.seed==null?12345:opts.seed);
+  var ELECTION_MIN=opts.electionMin||15, ELECTION_MAX=opts.electionMax||30, HEARTBEAT=opts.heartbeat||5;
+  var tickCount=0, seq=0, delay=1, dropRate=0, partition=null;
+  var queue=[], events=[];
+  var nodes=[];
+  function majority(){return Math.floor(size/2)+1;}
+  function ev(type,msg){events.push({tick:tickCount,type:type,msg:msg});if(events.length>600)events.splice(0,events.length-600);}
+  function resetTimer(n){n.electionDeadline=tickCount+ELECTION_MIN+Math.floor(rng()*(ELECTION_MAX-ELECTION_MIN));n.electionSpan=n.electionDeadline-tickCount;}
+  function lastLogIndex(n){return n.log.length;}
+  function lastLogTerm(n){return n.log.length?n.log[n.log.length-1].term:0;}
+  function makeNode(id){
+    var n={id:id,state:"follower",currentTerm:0,votedFor:null,log:[],commitIndex:0,lastApplied:0,
+      alive:true,leaderId:null,votes:{},nextIndex:{},matchIndex:{},heartbeatCountdown:0,electionDeadline:0,electionSpan:1};
+    resetTimer(n);return n;
+  }
+  for(var i=0;i<size;i++)nodes.push(makeNode(i));
+  function canTalk(a,b){
+    if(!partition)return true;
+    var ga=-1,gb=-1;
+    partition.forEach(function(g,gi){if(g.indexOf(a)>=0)ga=gi;if(g.indexOf(b)>=0)gb=gi;});
+    return ga===gb;
+  }
+  function send(from,to,type,payload){
+    if(from===to)return;
+    if(dropRate>0&&rng()<dropRate){ev("fault","訊息遺失：節點 "+(from+1)+" → "+(to+1)+"（"+type+"）");return;}
+    queue.push({from:from,to:to,type:type,payload:payload,deliverAt:tickCount+delay,seq:seq++});
+  }
+  function stepDown(n,term){
+    if(term>n.currentTerm){n.currentTerm=term;n.votedFor=null;}
+    if(n.state!=="follower"){ev("vote","節點 "+(n.id+1)+" 退回 Follower（任期 "+n.currentTerm+"）");}
+    n.state="follower";n.votes={};
+  }
+  function becomeLeader(n){
+    n.state="leader";n.leaderId=n.id;n.heartbeatCountdown=0;
+    nodes.forEach(function(p){n.nextIndex[p.id]=n.log.length+1;n.matchIndex[p.id]=(p.id===n.id?n.log.length:0);});
+    ev("elect","👑 節點 "+(n.id+1)+" 在任期 "+n.currentTerm+" 當選領導者（"+Object.keys(n.votes).length+"/"+size+" 票，過半門檻 "+majority()+"）");
+    broadcastAppend(n);
+  }
+  function startElection(n){
+    n.state="candidate";n.currentTerm++;n.votedFor=n.id;n.leaderId=null;
+    n.votes={};n.votes[n.id]=true;resetTimer(n);
+    ev("vote","🗳️ 節點 "+(n.id+1)+" 選舉逾時，成為候選人參選任期 "+n.currentTerm+"（日誌長度 "+n.log.length+"，最後任期 "+lastLogTerm(n)+"）");
+    if(size===1){becomeLeader(n);return;}
+    nodes.forEach(function(p){if(p.id!==n.id)send(n.id,p.id,"RequestVote",
+      {term:n.currentTerm,lastLogIndex:lastLogIndex(n),lastLogTerm:lastLogTerm(n)});});
+  }
+  function sendAppend(leader,to){
+    var next=leader.nextIndex[to]||(leader.log.length+1);
+    var prevIndex=next-1;
+    var prevTerm=prevIndex>0?leader.log[prevIndex-1].term:0;
+    send(leader.id,to,"AppendEntries",{term:leader.currentTerm,prevLogIndex:prevIndex,prevLogTerm:prevTerm,
+      entries:leader.log.slice(prevIndex).map(function(e){return{term:e.term,cmd:e.cmd};}),
+      leaderCommit:leader.commitIndex});
+  }
+  function broadcastAppend(leader){nodes.forEach(function(p){if(p.id!==leader.id)sendAppend(leader,p.id);});}
+  function tryAdvanceCommit(leader){
+    for(var N=leader.log.length;N>leader.commitIndex;N--){
+      if(leader.log[N-1].term!==leader.currentTerm)continue; /* §5.4.2: only commit current-term entries directly */
+      var count=0;
+      nodes.forEach(function(p){if((leader.matchIndex[p.id]||0)>=N)count++;});
+      if(count>=majority()){
+        leader.commitIndex=N;leader.lastApplied=N;
+        ev("commit","✅ 領導者節點 "+(leader.id+1)+" 提交至索引 "+N+"（"+count+"/"+size+" 已複寫，過半）");
+        broadcastAppend(leader); /* propagate new leaderCommit */
+        return;
+      }
+    }
+  }
+  function handleRequestVote(n,m){
+    var p=m.payload, granted=false;
+    if(p.term<n.currentTerm){ /* stale candidate */ }
+    else{
+      if(p.term>n.currentTerm)stepDown(n,p.term);
+      var myTerm=lastLogTerm(n);
+      var upToDate=(p.lastLogTerm>myTerm)||(p.lastLogTerm===myTerm&&p.lastLogIndex>=n.log.length);
+      if((n.votedFor===null||n.votedFor===m.from)&&upToDate){
+        granted=true;n.votedFor=m.from;resetTimer(n);
+        ev("vote","節點 "+(n.id+1)+" 投票給節點 "+(m.from+1)+"（任期 "+p.term+"，候選人日誌夠新）");
+      }else if(!upToDate){
+        ev("vote","節點 "+(n.id+1)+" 拒絕節點 "+(m.from+1)+"：候選人日誌較舊（選舉限制）");
+      }
+    }
+    send(n.id,m.from,"RequestVoteReply",{term:n.currentTerm,granted:granted});
+  }
+  function handleRequestVoteReply(n,m){
+    var p=m.payload;
+    if(p.term>n.currentTerm){stepDown(n,p.term);resetTimer(n);return;}
+    if(n.state!=="candidate"||p.term!==n.currentTerm||!p.granted)return;
+    n.votes[m.from]=true;
+    if(Object.keys(n.votes).length>=majority())becomeLeader(n);
+  }
+  function handleAppendEntries(n,m){
+    var p=m.payload;
+    if(p.term<n.currentTerm){
+      send(n.id,m.from,"AppendEntriesReply",{term:n.currentTerm,success:false,conflictIndex:n.log.length+1});
+      return;
+    }
+    if(p.term>n.currentTerm||n.state==="candidate")stepDown(n,p.term);
+    n.state="follower";n.leaderId=m.from;resetTimer(n);
+    /* Log Matching consistency check */
+    if(p.prevLogIndex>0){
+      if(n.log.length<p.prevLogIndex){
+        send(n.id,m.from,"AppendEntriesReply",{term:n.currentTerm,success:false,conflictIndex:n.log.length+1});
+        return;
+      }
+      if(n.log[p.prevLogIndex-1].term!==p.prevLogTerm){
+        var conflictTerm=n.log[p.prevLogIndex-1].term, ci=p.prevLogIndex;
+        while(ci>1&&n.log[ci-2].term===conflictTerm)ci--;
+        send(n.id,m.from,"AppendEntriesReply",{term:n.currentTerm,success:false,conflictIndex:ci});
+        return;
+      }
+    }
+    for(var i=0;i<p.entries.length;i++){
+      var idx=p.prevLogIndex+1+i; /* 1-based */
+      var existing=n.log[idx-1];
+      if(existing&&existing.term!==p.entries[i].term){
+        ev("fault","節點 "+(n.id+1)+" 截斷衝突日誌：索引 "+idx+" 起的未提交項目被領導者覆寫");
+        n.log.length=idx-1;
+        for(var j=i;j<p.entries.length;j++)n.log.push({term:p.entries[j].term,cmd:p.entries[j].cmd});
+        break;
+      }
+      if(!existing)n.log.push({term:p.entries[i].term,cmd:p.entries[i].cmd});
+    }
+    if(p.leaderCommit>n.commitIndex){
+      n.commitIndex=Math.min(p.leaderCommit,n.log.length);
+      n.lastApplied=n.commitIndex;
+    }
+    send(n.id,m.from,"AppendEntriesReply",{term:n.currentTerm,success:true,matchIndex:p.prevLogIndex+p.entries.length});
+  }
+  function handleAppendEntriesReply(n,m){
+    var p=m.payload;
+    if(p.term>n.currentTerm){stepDown(n,p.term);resetTimer(n);return;}
+    if(n.state!=="leader"||p.term!==n.currentTerm)return;
+    if(p.success){
+      if(p.matchIndex>(n.matchIndex[m.from]||0)){
+        n.matchIndex[m.from]=p.matchIndex;
+        n.nextIndex[m.from]=p.matchIndex+1;
+        tryAdvanceCommit(n);
+      }
+    }else{
+      var next=Math.max(1,Math.min((n.nextIndex[m.from]||n.log.length+1)-1,p.conflictIndex||1));
+      n.nextIndex[m.from]=next;
+      sendAppend(n,m.from); /* retry with earlier prevLogIndex */
+    }
+  }
+  function deliver(m){
+    var n=nodes[m.to];
+    if(!n.alive||!nodes[m.from].alive)return;
+    if(!canTalk(m.from,m.to))return; /* partition drops in-flight messages */
+    if(m.type==="RequestVote")handleRequestVote(n,m);
+    else if(m.type==="RequestVoteReply")handleRequestVoteReply(n,m);
+    else if(m.type==="AppendEntries")handleAppendEntries(n,m);
+    else if(m.type==="AppendEntriesReply")handleAppendEntriesReply(n,m);
+  }
+  function tick(steps){
+    steps=steps||1;
+    for(var s=0;s<steps;s++){
+      tickCount++;
+      var due=[],rest=[];
+      queue.forEach(function(m){(m.deliverAt<=tickCount?due:rest).push(m);});
+      queue=rest;
+      due.sort(function(a,b){return a.deliverAt-b.deliverAt||a.seq-b.seq;});
+      due.forEach(deliver);
+      nodes.forEach(function(n){
+        if(!n.alive)return;
+        if(n.state==="leader"){
+          if(--n.heartbeatCountdown<=0){n.heartbeatCountdown=HEARTBEAT;broadcastAppend(n);}
+        }else if(tickCount>=n.electionDeadline){
+          startElection(n);
+        }
+      });
+    }
+    return tickCount;
+  }
+  function currentLeader(){
+    var best=null;
+    nodes.forEach(function(n){if(n.alive&&n.state==="leader"&&(!best||n.currentTerm>best.currentTerm))best=n;});
+    return best;
+  }
+  function submitTo(id,cmd){
+    var n=nodes[id];
+    if(!n||!n.alive)return{ok:false,error:"節點不存在或已停機"};
+    if(n.state!=="leader")return{ok:false,error:"節點 "+(id+1)+" 不是領導者（目前是 "+n.state+"）"};
+    n.log.push({term:n.currentTerm,cmd:String(cmd)});
+    n.matchIndex[n.id]=n.log.length;
+    ev("commit","📥 領導者節點 "+(n.id+1)+" 收到指令「"+cmd+"」→ 日誌索引 "+n.log.length+"（任期 "+n.currentTerm+"），開始複寫");
+    broadcastAppend(n);
+    tryAdvanceCommit(n);
+    return{ok:true,index:n.log.length,term:n.currentTerm,leaderId:n.id};
+  }
+  function submit(cmd){
+    var l=currentLeader();
+    if(!l)return{ok:false,error:"目前沒有領導者，請等選舉完成"};
+    return submitTo(l.id,cmd);
+  }
+  function kill(id){var n=nodes[id];if(n&&n.alive){n.alive=false;ev("fault","💀 節點 "+(id+1)+" 停機（"+n.state+"，任期 "+n.currentTerm+"）");}}
+  function restart(id){
+    var n=nodes[id];if(!n||n.alive)return;
+    n.alive=true;n.state="follower";n.leaderId=null;n.votes={};
+    n.commitIndex=0;n.lastApplied=0; /* volatile state resets; term/vote/log persist */
+    resetTimer(n);
+    ev("fault","🔌 節點 "+(id+1)+" 重啟（保留日誌 "+n.log.length+" 筆與任期 "+n.currentTerm+"，commitIndex 待領導者同步）");
+  }
+  function snapshot(){
+    return{tick:tickCount,size:size,partition:partition?partition.map(function(g){return g.slice();}):null,
+      nodes:nodes.map(function(n){return{id:n.id,state:n.state,term:n.currentTerm,votedFor:n.votedFor,
+        log:n.log.map(function(e){return{term:e.term,cmd:e.cmd};}),commitIndex:n.commitIndex,
+        alive:n.alive,leaderId:n.leaderId,votes:Object.keys(n.votes).length};})};
+  }
+  ev("vote","叢集啟動："+size+" 個節點，過半門檻 "+majority()+"，選舉逾時隨機 "+ELECTION_MIN+"–"+ELECTION_MAX+" ticks");
+  return{
+    nodes:nodes,events:events,tick:tick,submit:submit,submitTo:submitTo,kill:kill,restart:restart,
+    currentLeader:currentLeader,snapshot:snapshot,majority:majority,
+    setDelay:function(d){delay=Math.max(1,d|0);},
+    setDropRate:function(r){dropRate=Math.min(1,Math.max(0,r));},
+    setPartition:function(groups){partition=groups?groups.map(function(g){return g.slice();}):null;
+      ev("fault",partition?("✂️ 網路分割："+partition.map(function(g){return"{"+g.map(function(x){return x+1;}).join(",")+"}";}).join(" | ")):"🩹 網路修復");},
+    heal:function(){this.setPartition(null);},
+    forceElection:function(id){var n=nodes[id];if(n&&n.alive&&n.state!=="leader")startElection(n);},
+    get tickCount(){return tickCount;},
+    get partition(){return partition;}
+  };
+}
+/* ============ UI ============ */
+var $=function(id){return document.getElementById(id);};
+var cluster=null, running=true, timer=null, seedCounter=1000;
+var STATE_ZH={leader:"Leader 領導者",candidate:"Candidate 候選人",follower:"Follower 跟隨者"};
+function esc(s){return String(s).replace(/[&<>"']/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];});}
+function buildNodes(){
+  var wrap=$("nodes");wrap.innerHTML="";
+  cluster.nodes.forEach(function(n){
+    var d=document.createElement("div");d.className="node";d.id="node-"+n.id;
+    d.innerHTML='<h3>節點 '+(n.id+1)+' <span class="badge follower"></span></h3>'+
+      '<div class="meta"></div><div class="bar"><i></i></div>'+
+      '<div class="log"></div>'+
+      '<div class="row"><button data-act="toggle"></button><button data-act="elect">⚡ 強制逾時參選</button></div>';
+    d.querySelector('[data-act="toggle"]').addEventListener("click",function(){
+      if(cluster.nodes[n.id].alive)cluster.kill(n.id);else cluster.restart(n.id);render();
+    });
+    d.querySelector('[data-act="elect"]').addEventListener("click",function(){cluster.forceElection(n.id);render();});
+    wrap.appendChild(d);
+  });
+}
+function render(){
+  var snap=cluster.snapshot();
+  $("tickOut").textContent=snap.tick;
+  var leader=cluster.currentLeader();
+  $("leaderOut").textContent=leader?("節點 "+(leader.id+1)):"無";
+  $("termOut").textContent=leader?leader.currentTerm:Math.max.apply(null,snap.nodes.map(function(n){return n.term;}));
+  $("commitOut").textContent=leader?leader.commitIndex:0;
+  $("partitionOut").textContent=snap.partition?("已分割："+snap.partition.map(function(g){return"{"+g.map(function(x){return x+1;}).join(",")+"}";}).join(" | ")):"網路正常";
+  snap.nodes.forEach(function(sn){
+    var el=$("node-"+sn.id);if(!el)return;
+    var n=cluster.nodes[sn.id];
+    el.className="node "+(sn.alive?sn.state:"dead");
+    var badge=el.querySelector(".badge");
+    badge.className="badge "+(sn.alive?sn.state:"dead");
+    badge.textContent=sn.alive?STATE_ZH[sn.state]:"已停機";
+    el.querySelector(".meta").textContent="任期 "+sn.term+" · 已提交 "+sn.commitIndex+"/"+sn.log.length+
+      (sn.state==="candidate"&&sn.alive?" · 得票 "+sn.votes+"/"+cluster.majority():"")+
+      (sn.leaderId!=null&&sn.state!=="leader"?" · 認領導者為節點 "+(sn.leaderId+1):"");
+    var remain=sn.alive&&sn.state!=="leader"?Math.max(0,n.electionDeadline-snap.tick):0;
+    el.querySelector(".bar i").style.width=(sn.state==="leader"&&sn.alive?100:(n.electionSpan?Math.round(100*remain/n.electionSpan):0))+"%";
+    var logEl=el.querySelector(".log");
+    logEl.innerHTML=sn.log.length?sn.log.map(function(e,i){
+      return '<span class="entry'+(i<sn.commitIndex?" committed":"")+'" title="索引 '+(i+1)+'，任期 '+e.term+(i<sn.commitIndex?"，已提交":"，未提交")+'">'+(i+1)+". "+esc(e.cmd)+' <small>T'+e.term+"</small></span>";
+    }).join(""):'<span class="empty">（日誌為空）</span>';
+    el.querySelector('[data-act="toggle"]').textContent=sn.alive?"💀 停機":"🔌 重啟";
+  });
+  var evEl=$("events");
+  evEl.innerHTML=cluster.events.slice(-60).reverse().map(function(e){
+    return '<div class="ev '+e.type+'"><time>t='+e.tick+"</time>"+esc(e.msg)+"</div>";
+  }).join("");
+}
+function resetCluster(){
+  var size=parseInt($("sizeSel").value,10)||5;
+  cluster=createCluster({size:size,seed:seedCounter+=7919});
+  cluster.setDelay(parseInt($("delay").value,10)||1);
+  cluster.setDropRate((parseInt($("drop").value,10)||0)/100);
+  buildNodes();render();
+}
+function loop(){
+  if(running){cluster.tick(parseInt($("speed").value,10)||6);render();}
+}
+$("resetBtn").addEventListener("click",resetCluster);
+$("sizeSel").addEventListener("change",resetCluster);
+$("pauseBtn").addEventListener("click",function(){running=!running;this.textContent=running?"⏸ 暫停":"▶ 繼續";});
+$("stepBtn").addEventListener("click",function(){cluster.tick(1);render();});
+$("submitBtn").addEventListener("click",doSubmit);
+$("cmdInput").addEventListener("keydown",function(e){if(e.key==="Enter")doSubmit();});
+function doSubmit(){
+  var v=$("cmdInput").value.trim();
+  if(!v){$("submitMsg").textContent="請先輸入指令";return;}
+  var r=cluster.submit(v);
+  $("submitMsg").textContent=r.ok?("已寫入領導者日誌索引 "+r.index+"，複寫中…"):("⚠️ "+r.error);
+  if(r.ok)$("cmdInput").value="";
+  render();
+}
+$("partitionBtn").addEventListener("click",function(){
+  var size=cluster.nodes.length, leader=cluster.currentLeader();
+  var minority=[],majorityG=[];
+  /* put the current leader (if any) in the minority so the demo shows it cannot commit */
+  var ids=cluster.nodes.map(function(n){return n.id;});
+  if(leader){ids.splice(ids.indexOf(leader.id),1);ids.unshift(leader.id);}
+  var cut=Math.floor(size/2);
+  minority=ids.slice(0,cut);majorityG=ids.slice(cut);
+  cluster.setPartition([minority,majorityG]);render();
+});
+$("healBtn").addEventListener("click",function(){cluster.heal();render();});
+$("delay").addEventListener("input",function(){$("delayOut").textContent=this.value+" tick";cluster.setDelay(parseInt(this.value,10));});
+$("drop").addEventListener("input",function(){$("dropOut").textContent=this.value+"%";cluster.setDropRate(parseInt(this.value,10)/100);});
+resetCluster();
+timer=setInterval(loop,120);
+window.__app={
+  createCluster:createCluster,
+  get cluster(){return cluster;},
+  reset:function(size,seed){cluster=createCluster({size:size||5,seed:seed==null?42:seed});buildNodes();render();return cluster;},
+  tick:function(n){cluster.tick(n||1);render();return cluster.snapshot();},
+  submit:function(cmd){var r=cluster.submit(cmd);render();return r;},
+  snapshot:function(){return cluster.snapshot();},
+  pause:function(){running=false;}
+};
+</script>
+</body>
+</html>
